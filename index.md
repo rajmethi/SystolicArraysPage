@@ -1,123 +1,157 @@
-# Project Proposal
+# Build and run everything:   make
+# Lint only:                  make lint
+# One top-level size:         make test_top ROWS=16 COLS=16
+# Tiling driver:              make gemm NUM_ARRAYS=4 ROWS=16 COLS=16
+#                             build/gemm_4x16x16/Vmulti_array_top --M 64 --K 512 --N 512 --bw 64
+# Model vs. simulation:       make validate
+# Figures, CSVs, summary:      make sweeps
+VERILATOR ?= verilator
+PYTHON ?= python3
+ROWS ?= 8
+COLS ?= 8
+NUM_ARRAYS ?= 4
+BUILD := $(CURDIR)/build
+VFLAGS := -Wall --cc --exe --build -j 0 -O2 --x-assign unique --x-initial unique
+RTL_TOP := $(CURDIR)/rtl/pe.sv $(CURDIR)/rtl/pe_array.sv $(CURDIR)/rtl/systolic_top.sv
+RTL_ALL := $(RTL_TOP) $(CURDIR)/rtl/multi_array_top.sv
 
-## TITLE
-**Systolic Arrays for LLM Inference: Parallel Efficiency of Prefill vs. Decode on a Parameterized INT8 Accelerator**
+.PHONY: all test lint test_golden test_pe test_array test_array_all test_top test_top_all \
+        test_multi test_multi_all gemm test_gemm test_gemm_all validate sweeps heatmap vivado cublas clean
+all: lint test
+test: test_golden test_pe test_array_all test_top_all test_multi_all test_gemm_all
 
-Raj Methi and Megha Narayanan
+quiet = mkdir -p $(BUILD)/logs; \
+  if $(MAKE) --no-print-directory $(1) > $(BUILD)/logs/$(2).log 2>&1; then \
+    grep -E "PASS|hand check" $(BUILD)/logs/$(2).log; \
+  else \
+    tail -n 30 $(BUILD)/logs/$(2).log; echo "FAILED: make $(1)  (full log: build/logs/$(2).log)"; exit 1; \
+  fi
 
-## URL
-https://megha-narayanan.github.io/systolicarrays/
+lint:
+	$(VERILATOR) --lint-only -Wall --top-module pe rtl/pe.sv
+	$(VERILATOR) --lint-only -Wall --top-module pe_array -GROWS=$(ROWS) -GCOLS=$(COLS) rtl/pe.sv rtl/pe_array.sv
+	$(VERILATOR) --lint-only -Wall --top-module systolic_top -GROWS=$(ROWS) -GCOLS=$(COLS) $(RTL_TOP)
+	$(VERILATOR) --lint-only -Wall --top-module systolic_top -GROWS=$(ROWS) -GCOLS=$(COLS) -DPERF_COUNTERS $(RTL_TOP)
+	$(VERILATOR) --lint-only -Wall --top-module multi_array_top -GNUM_ARRAYS=$(NUM_ARRAYS) \
+	  -GROWS=$(ROWS) -GCOLS=$(COLS) -DPERF_COUNTERS $(RTL_ALL)
 
-## SUMMARY
-We will build a parameterized INT8 output-stationary systolic array in SystemVerilog and simulate it cycle-accurately with Verilator, driven by a C++ host runtime with a bandwidth-limited memory model. Using matrix shapes from a real LLM, we will measure how well the array's parallelism is used in compute-bound prefill versus memory-bound decode, and whether one large array or several smaller ones makes better use of a fixed compute budget once memory bandwidth and real FPGA clock speed are accounted for. For decode, we will also measure how batching and 4-bit weights reduce the memory bottleneck, and how KV-cache traffic limits both as batch size and context length grow. We will compare against cuBLAS INT8 on the GHC GPUs.
+test_golden:
+	mkdir -p $(BUILD)
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -o $(BUILD)/test_golden tb/test_golden.cpp
+	$(BUILD)/test_golden
 
-## BACKGROUND
-LLM inference is dominated by matrix multiplies \(C = A \times B\) (activations × weights), which appear in two phases:
+test_pe:
+	mkdir -p $(BUILD)/pe
+	$(VERILATOR) $(VFLAGS) --top-module pe -Mdir $(BUILD)/pe $(CURDIR)/rtl/pe.sv $(CURDIR)/tb/tb_pe.cpp
+	$(BUILD)/pe/Vpe
 
-- **Prefill** processes the whole prompt at once. \(A\) has \(M\) = (number of prompt tokens) rows, so every weight is reused \(M\) times, giving large, compute-bound GEMMs.
-- **Decode** generates one token at a time. At batch size 1, \(M = 1\) (a matrix-vector product): each INT8 weight is used for exactly one multiply-accumulate (MAC), so performance is limited by how fast weights arrive from memory. Batching \(B\) sequences reuses each weight \(B\) times, but attention also reads each sequence's own **KV cache** (stored keys and values of all previous tokens), which cannot be shared across the batch.
+test_array:
+	mkdir -p $(BUILD)/array_$(ROWS)x$(COLS)
+	$(VERILATOR) $(VFLAGS) --top-module pe_array -GROWS=$(ROWS) -GCOLS=$(COLS) \
+	  -CFLAGS "-DROWS=$(ROWS) -DCOLS=$(COLS)" -Mdir $(BUILD)/array_$(ROWS)x$(COLS) \
+	  $(CURDIR)/rtl/pe.sv $(CURDIR)/rtl/pe_array.sv $(CURDIR)/tb/tb_pe_array.cpp
+	$(BUILD)/array_$(ROWS)x$(COLS)/Vpe_array
 
-A systolic array is a 2D grid of processing elements (PEs) that pass operands to their neighbors instead of fetching them from a shared memory. In our **output-stationary** design:
+# Sizes from the plan, plus non-square and 1-wide edge cases.
+ARRAY_SIZES := 1x1 2x2 3x3 4x4 8x8 16x16 32x32 2x5 5x2 4x8 8x2 1x8 8x1
+test_array_all:
+	@for s in $(ARRAY_SIZES); do \
+	  $(call quiet,test_array ROWS=$${s%x*} COLS=$${s#*x},array_$$s); \
+	done
 
-- PE \((i,j)\) owns output \(C(i,j)\) in a local 32-bit accumulator, so partial sums never leave the PE.
-- Row \(i\) of \(A\) streams in from the left; column \(j\) of \(B\) streams in from the top.
-- Inputs are skewed by one cycle per row/column, so \(A(i,k)\) and \(B(k,j)\) meet at PE \((i,j)\) on cycle \(t = i + j + k\).
+# Full top-level test: skew, FSM, drain, latency and counters vs. the golden model.
+test_top:
+	mkdir -p $(BUILD)/top_$(ROWS)x$(COLS)
+	$(VERILATOR) $(VFLAGS) -DPERF_COUNTERS --top-module systolic_top -GROWS=$(ROWS) -GCOLS=$(COLS) \
+	  -CFLAGS "-DROWS=$(ROWS) -DCOLS=$(COLS) -DPERF_COUNTERS -I$(CURDIR)/tb" -Mdir $(BUILD)/top_$(ROWS)x$(COLS) \
+	  $(RTL_TOP) $(CURDIR)/tb/tb_top.cpp
+	$(BUILD)/top_$(ROWS)x$(COLS)/Vsystolic_top
 
-```
-          B[k,0]    B[k,1]    B[k,2]      (column j delayed j cycles)
-            v         v         v
-A[0,k] -> [PE00] -> [PE01] -> [PE02]
-            v         v         v
-A[1,k] -> [PE10] -> [PE11] -> [PE12]      (row i delayed i cycles)
-            v         v         v
-A[2,k] -> [PE20] -> [PE21] -> [PE22]
-```
+TOP_SIZES := 1x1 2x2 3x5 5x3 8x8 16x16 32x32 1x8 8x1
+test_top_all:
+	@for s in $(TOP_SIZES); do \
+	  $(call quiet,test_top ROWS=$${s%x*} COLS=$${s#*x},top_$$s); \
+	done
 
-Every value entering an \(N \times N\) array is reused by \(N\) PEs, so the array performs \(N^2\) MACs per cycle while reading only \(2N\) bytes. This data reuse (high arithmetic intensity) is what makes systolic arrays efficient, and weight reuse is exactly what decode lacks.
+test_multi:
+	mkdir -p $(BUILD)/multi_$(NUM_ARRAYS)x$(ROWS)x$(COLS)
+	$(VERILATOR) $(VFLAGS) -DPERF_COUNTERS --top-module multi_array_top \
+	  -GNUM_ARRAYS=$(NUM_ARRAYS) -GROWS=$(ROWS) -GCOLS=$(COLS) \
+	  -CFLAGS "-DNUM_ARRAYS=$(NUM_ARRAYS) -DROWS=$(ROWS) -DCOLS=$(COLS) -DPERF_COUNTERS -I$(CURDIR)/tb" \
+	  -Mdir $(BUILD)/multi_$(NUM_ARRAYS)x$(ROWS)x$(COLS) $(RTL_ALL) $(CURDIR)/tb/tb_multi.cpp
+	$(BUILD)/multi_$(NUM_ARRAYS)x$(ROWS)x$(COLS)/Vmulti_array_top
 
-## THE CHALLENGE
+# The three 1,024-PE study configurations, and small and non-square ones.
+MULTI_CONFIGS := 1x32x32 4x16x16 16x8x8 2x4x4 3x2x5 8x1x1
+test_multi_all:
+	@for c in $(MULTI_CONFIGS); do \
+	  n=$${c%%x*}; rc=$${c#*x}; \
+	  $(call quiet,test_multi NUM_ARRAYS=$$n ROWS=$${rc%x*} COLS=$${rc#*x},multi_$$c); \
+	done
 
-### Workload
-- **Fill and drain.** Because inputs are skewed, PEs far from the top-left corner start late and PEs near it finish early. For an \(N \times N\) array and a tile of depth \(K\), compute takes about \(K + 2N - 2\) cycles, so utilization is roughly \(K / (K + 2N - 2)\) before the cost of draining results. Small tiles make this worse.
-- **Decode shape mismatch.** With \(M = 1\), only one of the \(N\) rows has work, so utilization is at most \(1/N\). Even a fully busy array cannot outrun the rate at which weights arrive from memory.
-- **Tiling and data movement.** Real layers are far larger than the array, so the host must tile them and stage operands in on-chip buffers. If loading the next tile cannot overlap with computing the current one, PEs stall.
-- **Two kinds of decode traffic.** Each decode step reads all weights (about 8 GB at INT8 for an 8B model), shared across the batch, plus each sequence's KV cache (about 64 KB per token of context at INT8 for Llama 3 8B, so about 256 MB per sequence at 4,096 tokens). At batch 32 and 4,096-token contexts the two are roughly equal, so batching and weight quantization both stop helping once KV traffic dominates.
+GEMM_DIR = $(BUILD)/gemm_$(NUM_ARRAYS)x$(ROWS)x$(COLS)
+gemm:
+	mkdir -p $(GEMM_DIR)
+	$(VERILATOR) $(VFLAGS) -DPERF_COUNTERS --top-module multi_array_top \
+	  -GNUM_ARRAYS=$(NUM_ARRAYS) -GROWS=$(ROWS) -GCOLS=$(COLS) \
+	  -CFLAGS "-DNUM_ARRAYS=$(NUM_ARRAYS) -DROWS=$(ROWS) -DCOLS=$(COLS) -DPERF_COUNTERS -I$(CURDIR)/tb" \
+	  -Mdir $(GEMM_DIR) $(RTL_ALL) $(CURDIR)/tb/run_gemm.cpp
 
-### System constraints
-- **Reuse vs. bandwidth when scaling out.** Splitting a fixed compute budget into smaller independent arrays reduces reuse, so each MAC needs more memory bandwidth:
+test_gemm: gemm
+	$(GEMM_DIR)/Vmulti_array_top --selftest
 
-  | Configuration | PEs | Bytes in per cycle | MACs per byte |
-  |---|---|---|---|
-  | 1 × 32×32 | 1024 | 64 | 16 |
-  | 4 × 16×16 | 1024 | 128 | 8 |
-  | 16 × 8×8 | 1024 | 256 | 4 |
+GEMM_CONFIGS := 1x32x32 4x16x16 16x8x8 3x2x5
+test_gemm_all:
+	@for c in $(GEMM_CONFIGS); do \
+	  n=$${c%%x*}; rc=$${c#*x}; \
+	  $(call quiet,test_gemm NUM_ARRAYS=$$n ROWS=$${rc%x*} COLS=$${rc#*x},gemm_$$c); \
+	done
+validate:
+	$(PYTHON) model/validate.py
 
-  Smaller arrays also lose less time to fill and drain (smaller \(N\)). For decode, the tradeoff flips: with \(M = 1\), an array absorbs at most one weight per column per cycle, so sixteen 8×8 arrays can consume 128 weights per cycle versus 32 for one 32×32 array.
-- **Clock speed.** Because a systolic array only wires PEs to their neighbors, its clock speed should in principle not degrade much as it grows. We expect any slowdown to come from signals that reach every PE (stall/enable, reset) and from the result readout path. We will measure this with post-place-and-route timing rather than assume it.
+sweeps:
+	$(PYTHON) model/sweeps.py $(if $(FMAX),--fmax $(FMAX))
 
-**Hypotheses:** (1) The best configuration depends mostly on available bandwidth and workload phase (larger arrays favored for prefill, smaller arrays for decode), with clock-speed differences playing a smaller role. (2) Weight-only INT4 roughly doubles decode throughput at small batch sizes and short contexts, but the gain shrinks as KV-cache traffic grows. Our experiments are designed to test both.
+# PE activity heatmap (poster): a traced build of the host runtime runs one small
+# prefill job and one decode job (two tiles per array each, no zeros in A or B)
+# and dumps VCDs; model/heatmap.py turns them into results/figures/heatmap*.
+HM_ARRAYS ?= 1
+HM_ROWS ?= 16
+HM_COLS ?= 16
+HM_K ?= 32
+HM_DIR = $(BUILD)/trace_$(HM_ARRAYS)x$(HM_ROWS)x$(HM_COLS)
+HM_PREFILL = $(shell echo $$((2 * $(HM_ARRAYS) * $(HM_ROWS)))),$(HM_K),$(HM_COLS)
+HM_DECODE = 1,$(HM_K),$(shell echo $$((2 * $(HM_ARRAYS) * $(HM_COLS))))
+hm_args = --nonzero --M $(word 1,$(subst $(comma), ,$(1))) --K $(word 2,$(subst $(comma), ,$(1))) \
+          --N $(word 3,$(subst $(comma), ,$(1)))
+comma := ,
+heatmap:
+	mkdir -p $(HM_DIR) $(BUILD)/heatmap
+	$(VERILATOR) $(VFLAGS) --trace -DPERF_COUNTERS --top-module multi_array_top \
+	  -GNUM_ARRAYS=$(HM_ARRAYS) -GROWS=$(HM_ROWS) -GCOLS=$(HM_COLS) \
+	  -CFLAGS "-DNUM_ARRAYS=$(HM_ARRAYS) -DROWS=$(HM_ROWS) -DCOLS=$(HM_COLS) -DPERF_COUNTERS -I$(CURDIR)/tb" \
+	  -Mdir $(HM_DIR) $(RTL_ALL) $(CURDIR)/tb/run_gemm.cpp
+	$(HM_DIR)/Vmulti_array_top $(call hm_args,$(HM_PREFILL)) --vcd $(BUILD)/heatmap/prefill.vcd
+	$(HM_DIR)/Vmulti_array_top $(call hm_args,$(HM_DECODE)) --vcd $(BUILD)/heatmap/decode.vcd
+	$(PYTHON) model/heatmap.py --prefill $(BUILD)/heatmap/prefill.vcd --prefill-shape $(HM_PREFILL) \
+	  --decode $(BUILD)/heatmap/decode.vcd --decode-shape $(HM_DECODE)
 
-## RESOURCES
-- **RTL and simulation:** SystemVerilog and Verilator (cycle-accurate C++ model of the RTL).
-- **Synthesis:** AMD Vivado (free edition) for post-place-and-route Fmax and LUT/DSP usage. In Week 1 we will choose one target FPGA part with enough DSP blocks for the largest configuration.
-- **GPU baseline:** NVIDIA GPUs in the GHC labs (cuBLAS INT8).
-- **Workloads:** attention-projection and feed-forward GEMM shapes from an open ~8B-parameter LLM (e.g., Llama 3 8B), with prefill \(M \in \{128, 512, 2048\}\) and decode batch sizes \(M \in \{1, 2, 4, \ldots, 64\}\). For decode we also include attention against the KV cache (\(QK^T\) and scores × \(V\)) at context lengths \(L \in \{512, 2048, 8192\}\).
-- **Code:** written from scratch (RTL, C++ host runtime, golden model, analytical model). The RTL is limited to the PE, array, input skew, result drain, control, and counters. Batching, INT4 weights, KV-cache attention, and load/compute overlap are handled in the C++ harness and memory model, so they add no new RTL.
-- **Special resources:** none required. An FPGA board is needed only for the 125% goal; we will ask course staff.
-- **References:**
-  - H. T. Kung, "Why Systolic Architectures?", *IEEE Computer*, 1982.
-  - N. P. Jouppi et al., "In-Datacenter Performance Analysis of a Tensor Processing Unit," ISCA 2017.
-  - A. Samajdar et al., "SCALE-Sim: Systolic CNN Accelerator Simulator," arXiv, 2018.
-  - J. Wang, L. Guo, J. Cong, "AutoSA: A Polyhedral Compiler for High-Performance Systolic Arrays on FPGA," FPGA 2021.
-  - W. Kwon et al., "Efficient Memory Management for Large Language Model Serving with PagedAttention," SOSP 2023.
-  - E. Frantar et al., "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers," ICLR 2023.
+# Vivado out-of-context synth + P&R of pe and the three 1,024-PE configurations,
+# then results/vivado.csv and the figures at each configuration's Fmax.
+vivado:
+	bash scripts/run_vivado.sh
 
-## GOALS AND DELIVERABLES
+# cuBLAS INT8 baseline (needs an NVIDIA GPU, e.g. a GHC machine): checks cuBLAS
+# against the golden model, then times the Llama projections -> results/cublas.csv.
+# Not part of `make test`. Override the GPU arch with: make cublas NVCC_ARCH=-arch=sm_75
+NVCC ?= nvcc
+NVCC_ARCH ?= -arch=native
+# GHC's CUDA 11.7 rejects its default gcc (> 11); use g++-11 when it exists (as in asst2).
+NVCC_CCBIN ?= $(if $(wildcard /usr/bin/g++-11),-ccbin /usr/bin/g++-11,)
+cublas:
+	mkdir -p $(BUILD)/cublas results
+	$(NVCC) -std=c++17 -O2 $(NVCC_ARCH) $(NVCC_CCBIN) -Itb -o $(BUILD)/cublas/cublas_int8 gpu/cublas_int8.cu -lcublas
+	$(BUILD)/cublas/cublas_int8 --out results/cublas.csv
 
-### 75% (must have)
-- Parameterized INT8 output-stationary array (8×8 to 32×32), verified bit-exact against a C++ golden model in Verilator.
-- C++ host runtime that tiles arbitrary matrices, applies input skew, and reads PE-activity counters (which can be compiled out so they do not affect synthesis results).
-- Cycle counts and utilization for prefill and decode shapes, compared against the \(K / (K + 2N - 2)\) prediction (for example, about 94% for \(N = 16\) and about 89% for \(N = 32\) at \(K = 512\)).
-- cuBLAS INT8 baseline on GHC GPUs for the same shapes.
-
-### 100% (plan to achieve)
-- Bandwidth-limited memory model in the harness (configurable bytes/cycle and latency), including overlapped loading of the next tile while the current one computes.
-- Roofline analysis of prefill vs. decode, including how much decode batching (\(M = 1\) to \(64\)) recovers.
-- Scale-up vs. scale-out sweep (1×32×32, 4×16×16, 16×8×8) at equal total memory bandwidth, combining simulated cycle counts with post-place-and-route Fmax to get effective throughput.
-- Analytical cycle model validated against simulation (target: within 10%), used to extrapolate full-size layers that are too slow to simulate in full.
-- Decode with KV-cache attention and weight-only INT4 (4-bit weights unpacked to INT8 before entering the array; activations and KV cache stay INT8), swept over batch size and context length.
-
-### 125% (hope to achieve)
-- Run the array on a real FPGA board and measure latency and power.
-- Custom CUDA Tensor Core (WMMA) kernel as a second GPU comparison.
-- Double-buffered operand buffers and the INT4 unpacker in RTL, replacing their harness models.
-
-### Questions we will answer
-1. How do array utilization and throughput differ between prefill and decode, and how much does batching help?
-2. For a fixed number of PEs, is one large array or several smaller ones faster once memory bandwidth and real clock speed are included, and does the answer differ between prefill and decode?
-3. How much do INT4 weights speed up decode, and how does KV-cache traffic limit that gain, and the gain from batching, as batch size and context length grow?
-
-GPU comparisons will be reported as a percentage of each platform's peak and as position on the roofline rather than raw GOPS, since the GPU has far more hardware. We count 1 MAC as 2 operations.
-
-### Poster session demo
-An animated, cycle-by-cycle heatmap of the PE grid from our Verilator runs: the diagonal wavefront filling the array during prefill next to decode lighting up a single row. Alongside it: utilization breakdowns, rooflines, the scale-up vs. scale-out results, and decode throughput vs. batch size for INT8 and INT4 weights at several context lengths.
-
-## PLATFORM CHOICE
-- **SystemVerilog + Verilator:** direct control over the hardware's parallel structure and exact cycle counts, without depending on a physical board.
-- **Vivado synthesis:** grounds the scale-up vs. scale-out comparison in real clock speeds and resource limits rather than ideal simulator assumptions.
-- **NVIDIA GPU + cuBLAS:** a production-grade baseline for the same INT8 matrix workloads.
-
-## SCHEDULE
-
-| Week | Raj (hardware) | Megha (software) |
-|---|---|---|
-| **Nov 5–8** | PE module and input skew logic; choose target FPGA part | C++ golden model and Verilator harness skeleton; choose LLM shapes |
-| **Nov 9** | **Proposal due** | **Proposal due** |
-| **Nov 9–15** | Parameterized N×N array with result drain; bit-exact tests | Host tiling driver; bandwidth-limited memory model |
-| **Nov 16–22** | PE-activity counters; first synthesis runs | First prefill vs. decode utilization sweeps (8×8 to 32×32); cuBLAS baseline |
-| **Nov 23** | **Milestone due** (with first utilization results) | **Milestone due** |
-| **Nov 23–29** *(Thanksgiving)* | Multi-array top level (4×16×16, 16×8×8); start place-and-route runs | Analytical model; validate against simulation; add KV-cache attention shapes |
-| **Nov 30–Dec 6** | Finish Fmax and resource sweep; load/compute overlap and INT4 weights in the harness | Bandwidth, batching, INT4, and KV-cache sweeps; combine cycle counts with Fmax for effective throughput |
-| **Dec 7–10** | Final plots and PE heatmap demo; report (joint) | Final analysis; report (joint) |
-| **Dec 10** | **Final report due** | **Final report due** |
-| **Dec 11** | **Poster session** | **Poster session** |
+clean:
+	rm -rf $(BUILD)
